@@ -15,6 +15,8 @@ import {
   runMigrations,
   type SchemaPlan,
 } from "./migrations.ts";
+import { OgmError } from "./errors.ts";
+import { type GqStatement, type PathOptions, type PathResult, type QueryBuilder, type Rows, splitStatements } from "./query.ts";
 import type { Repository } from "./repository.ts";
 import type { Schema, SchemaDef } from "./schema.ts";
 import { Session } from "./session.ts";
@@ -76,8 +78,49 @@ export class Ogm<D extends SchemaDef = SchemaDef> {
    * simple uses; give each request or task a `session()` of its own.
    */
   repository<K extends keyof D & string>(name: K): Repository<D, K> {
+    return this.#session().repository(name);
+  }
+
+  #session(): Session<D> {
     this.#default ??= this.session();
-    return this.#default.repository(name);
+    return this.#default;
+  }
+
+  /** GQ written by hand, on the OGM's own session: see `Session.query`. */
+  query<T = Record<string, unknown>>(statement: string | GqStatement, params: Record<string, unknown> = {}): Promise<Rows<T>> {
+    return this.#session().query<T>(statement, params);
+  }
+
+  /** A query over a pattern of several models, on the OGM's own session: see `Session.match`. */
+  match<A extends string, K extends keyof D & string>(alias: A, model: K): QueryBuilder<D, Record<A, K>> {
+    return this.#session().match(alias, model);
+  }
+
+  /** The shortest path between two nodes, on the OGM's own session: see `Session.path`. */
+  path(from: object | string, to: object | string, options: PathOptions = {}): Promise<PathResult | null> {
+    return this.#session().path(from, to, options);
+  }
+
+  /**
+   * Runs a GQ script: statements separated by `;` (comments and strings are
+   * understood), each with `params`, all in one transaction by default (all
+   * of them or none). Returns each statement's rows. Index and constraint
+   * statements are run with `{ transaction: false }`, each on its own.
+   */
+  async script(script: string, params: Record<string, unknown> = {}, options: { transaction?: boolean } = {}): Promise<Rows[]> {
+    const statements = splitStatements(script);
+    for (const statement of statements) {
+      if (/^(BEGIN|COMMIT|ROLLBACK)\b/i.test(statement)) {
+        throw new OgmError(`a script runs in one transaction of its own: leave out ${statement.split(/\s/)[0].toUpperCase()}`);
+      }
+    }
+    const run = async (session: Session<D>) => {
+      const out: Rows[] = [];
+      for (const statement of statements) out.push(await session.query(statement, params));
+      return out;
+    };
+    if (options.transaction === false) return run(this.session());
+    return this.namespace.transaction((tx) => run(new Session(this.models, new TransactionBackend(tx))));
   }
 
   /**

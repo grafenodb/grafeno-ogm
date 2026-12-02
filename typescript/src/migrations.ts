@@ -12,16 +12,20 @@ export interface Rule {
   kind: "index" | "constraint";
   /** The statement that creates it. */
   statement: string;
+  /** For an index: what it covers, as `SHOW INDEXES` lists it. */
+  shape?: { on: "nodes" | "edges"; label: string; property: string };
 }
 
 /** What `apply` would do. */
 export interface SchemaPlan {
-  /** Declared and missing. */
+  /** Declared and missing. An index the engine made on its own with the same shape is replaced by it. */
   create: Rule[];
   /** Made by the OGM earlier and no longer declared: dropped by `apply({ drop: true })`. */
   obsolete: { name: string; kind: "index" | "constraint"; statement: string }[];
   /** Declared and present. */
   present: string[];
+  /** Declared indexes another index (made by hand, under another name) already covers: left as they are. */
+  covered: { name: string; by: string }[];
 }
 
 export interface RuleOptions {
@@ -51,6 +55,8 @@ export function declaredRules(schema: Schema, options: RuleOptions = {}): Rule[]
     target: string,
     variable: string,
     properties: Map<string, Prop<unknown, boolean, boolean>>,
+    on: "nodes" | "edges",
+    label: string,
   ) => {
     for (const [name, prop] of properties) {
       const base = `ogm_${owner}_${name}`;
@@ -60,7 +66,12 @@ export function declaredRules(schema: Schema, options: RuleOptions = {}): Rule[]
       } else if (config.unique) {
         add({ name: `${base}_unique`, kind: "constraint", statement: `CREATE CONSTRAINT ${base}_unique IF NOT EXISTS ${target} REQUIRE ${variable}.${q(name)} IS UNIQUE` });
       } else if (config.index) {
-        add({ name: `${base}_index`, kind: "index", statement: `CREATE INDEX ${base}_index IF NOT EXISTS ${target} ON (${variable}.${q(name)})` });
+        add({
+          name: `${base}_index`,
+          kind: "index",
+          statement: `CREATE INDEX ${base}_index IF NOT EXISTS ${target} ON (${variable}.${q(name)})`,
+          shape: { on, label, property: name },
+        });
       }
       if (notNull && !config.optional && !config.nullable && !config.key) {
         add({ name: `${base}_not_null`, kind: "constraint", statement: `CREATE CONSTRAINT ${base}_not_null IF NOT EXISTS ${target} REQUIRE ${variable}.${q(name)} IS NOT NULL` });
@@ -73,10 +84,15 @@ export function declaredRules(schema: Schema, options: RuleOptions = {}): Rule[]
   };
 
   for (const meta of schema.models.values()) {
-    propertyRules(meta.label, forNode(meta), "n", meta.properties);
+    propertyRules(meta.label, forNode(meta), "n", meta.properties, "nodes", meta.label);
     for (const props of meta.indexes) {
       const name = `ogm_${meta.label}_${props.join("_")}_index`;
-      add({ name, kind: "index", statement: `CREATE INDEX ${name} IF NOT EXISTS ${forNode(meta)} ON (${props.map((prop) => `n.${q(prop)}`).join(", ")})` });
+      add({
+        name,
+        kind: "index",
+        statement: `CREATE INDEX ${name} IF NOT EXISTS ${forNode(meta)} ON (${props.map((prop) => `n.${q(prop)}`).join(", ")})`,
+        shape: { on: "nodes", label: meta.label, property: props.join(", ") },
+      });
     }
     for (const props of meta.unique) {
       const name = `ogm_${meta.label}_${props.join("_")}_unique`;
@@ -88,7 +104,7 @@ export function declaredRules(schema: Schema, options: RuleOptions = {}): Rule[]
     }
     for (const relation of meta.relations.values()) {
       if (relation.properties) {
-        propertyRules(`rel_${relation.label}`, `FOR ()-[r:${q(relation.label)}]-()`, "r", relation.properties);
+        propertyRules(`rel_${relation.label}`, `FOR ()-[r:${q(relation.label)}]-()`, "r", relation.properties, "edges", relation.label);
       }
     }
   }
@@ -103,13 +119,34 @@ function rows(result: { columns: string[]; rows: unknown[][] }): Record<string, 
 export async function planSchema(namespace: Namespace, schema: Schema, options: RuleOptions = {}): Promise<SchemaPlan> {
   const declared = declaredRules(schema, options);
   const constraints = new Set(rows(await namespace.query("SHOW CONSTRAINTS")).map((row) => String(row.name)));
-  const indexes = new Set(rows(await namespace.query("SHOW INDEXES")).map((row) => String(row.name)));
+  const indexRows = rows(await namespace.query("SHOW INDEXES"));
   const existing = new Map<string, "index" | "constraint">();
-  for (const name of indexes) if (!constraints.has(name)) existing.set(name, "index");
+  for (const row of indexRows) if (!constraints.has(String(row.name))) existing.set(String(row.name), "index");
   for (const name of constraints) existing.set(name, "constraint");
   const wanted = new Set(declared.map((rule) => rule.name));
+  const create: Rule[] = [];
+  const covered: { name: string; by: string }[] = [];
+  for (const rule of declared) {
+    if (existing.has(rule.name)) continue;
+    const shape = rule.shape;
+    const same = shape
+      ? indexRows.find(
+          (row) =>
+            !row.unique &&
+            (row.on ?? "nodes") === shape.on &&
+            row.label === shape.label &&
+            row.property === shape.property &&
+            (row.kind ?? "value") === "value",
+        )
+      : undefined;
+    if (!same) create.push(rule);
+    // An index the engine made on its own is replaced by a CREATE INDEX of the same shape.
+    else if (same.origin === "auto") create.push({ ...rule, statement: rule.statement.replace(" IF NOT EXISTS", "") });
+    else covered.push({ name: rule.name, by: String(same.name) });
+  }
   return {
-    create: declared.filter((rule) => !existing.has(rule.name)),
+    create,
+    covered,
     present: declared.filter((rule) => existing.has(rule.name)).map((rule) => rule.name),
     obsolete: [...existing]
       .filter(([name]) => name.startsWith("ogm_") && !wanted.has(name))

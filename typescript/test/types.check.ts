@@ -54,6 +54,51 @@ async function reads(): Promise<void> {
   ogm.repository("Planet");
   // @ts-expect-error update takes properties of the model
   await people.update("id", { nickname: "x" });
+
+  // Combined conditions and edge filters.
+  await people.count({ $or: [{ age: { lt: 18 } }, { employer: { $edge: { since: { gte: 2020 } } } }], $not: { role: "manager" } });
+  // @ts-expect-error friends has no edge properties
+  await people.count({ friends: { $edge: { since: 1 } } });
+  // @ts-expect-error since is a number
+  await people.count({ employer: { $edge: { since: "x" } } });
+
+  // Include with options, typed by the related model and its edge.
+  await ogm.repository("Company").get("id", { include: [{ staff: { where: { age: { gt: 30 } }, edge: { since: 2020 }, orderBy: { age: "desc" }, limit: 2 } }] });
+  // @ts-expect-error Person has no property "founded"
+  await ogm.repository("Company").get("id", { include: [{ staff: { where: { founded: 1 } } }] });
+
+  // Bulk operations.
+  const upserted: Person = await people.upsert({ name: "Ada", email: "a" }, { on: ["email"] });
+  // @ts-expect-error upsert finds by properties of the model
+  await people.upsert({ name: "Ada", email: "a" }, { on: ["employer"] });
+  const { entity, created } = await people.findOrCreate({ email: "a" }, { name: "Ada" });
+  expectType<Equal<typeof entity, Person>>();
+  expectType<Equal<typeof created, boolean>>();
+  await people.updateMany({ role: "designer" }, { tags: [] });
+  await people.increment({ name: "Ada" }, { age: 1 });
+  // @ts-expect-error only numeric properties grow
+  await people.increment("id", { name: 1 });
+
+  // Traversal, typed by the relation's target.
+  const companies = await people.traverse(upserted, "employer");
+  expectType<Equal<(typeof companies)[number], Company>>();
+  await people.traverse("id", "friends", { depth: [1, 3], where: { role: "designer" } });
+  // @ts-expect-error no such relation
+  await people.traverse("id", "enemies");
+
+  // The query builder: rows typed by name, optional parts nullable.
+  const rows = await ogm.match("p", "Person").related("p", "employer", "c").optional("c", "staff", "s").where("c", { name: "Acme" }).all();
+  expectType<Equal<(typeof rows)[number]["p"], Person>>();
+  expectType<Equal<(typeof rows)[number]["c"], Company>>();
+  expectType<Equal<(typeof rows)[number]["s"], Person | null>>();
+  // @ts-expect-error no name "x" is bound
+  ogm.match("p", "Person").where("x", {});
+  // @ts-expect-error Company has no relation "friends"
+  ogm.match("c", "Company").related("c", "friends", "f");
+  // @ts-expect-error Person has no property "founded"
+  ogm.match("p", "Person").orderBy("p", "founded");
+  const leads: Person[] = await ogm.match("w", "Project").related("w", "lead", "l").pluck("l");
+  void leads;
 }
 
 // Models declared as classes: the class is the entity type.

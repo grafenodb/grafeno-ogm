@@ -81,11 +81,22 @@ test("filters compile to lookup conditions and to GQ", () => {
   const gq = compileGq(person, { name: { prefix: "A" }, age: { in: [1, 2] }, employer: { name: "Acme" } }, "n", params);
   assert.equal(
     gq,
-    "n.`name` STARTS WITH $p0 AND n.`age` IN $p1 AND EXISTS { MATCH (n)-[r0_2:`works_at`]->(m0_2:`Company`) " +
-      "WHERE (r0_2.@valid_to IS NULL OR r0_2.@valid_to > $now) AND m0_2.`name` = $p2 }",
+    "n.`name` STARTS WITH $p0 AND n.`age` IN $p1 AND EXISTS { MATCH (n)-[r_1:`works_at`]->(m_0:`Company`) " +
+      "WHERE (r_1.@valid_to IS NULL OR r_1.@valid_to > $now) AND m_0.`name` = $p2 }",
   );
   assert.deepEqual(Object.keys(params.values).sort(), ["now", "p0", "p1", "p2"]);
   assert.equal(params.values.p2, "Acme");
+
+  const logic = new Params();
+  assert.equal(
+    compileGq(person, { $or: [{ age: { lt: 18 } }, { $not: { role: "engineer" } }], employer: { $edge: { since: { gte: 2020 } } } }, "n", logic),
+    "((n.`age` < $p0) OR (NOT (n.`role` = $p1))) AND EXISTS { MATCH (n)-[r_1:`works_at`]->(m_0:`Company`) " +
+      "WHERE (r_1.@valid_to IS NULL OR r_1.@valid_to > $now) AND r_1.`since` >= $p2 }",
+  );
+  assert.equal(compileGq(person, { $or: [] }, "n", new Params()), "false");
+  assert.throws(() => compileGq(person, { friends: { $edge: { since: 1 } } }, "n", new Params()), /no edge properties/);
+  assert.throws(() => compileGq(person, { employer: { $edge: { nope: 1 } } }, "n", new Params()), /no edge property "nope"/);
+  assert.throws(() => compileFind(person, { $or: [] }), /list\(\) or count\(\) for \$or/);
   assert.equal(compileOrder(person, { age: "desc", name: "asc" }, "n"), " ORDER BY n.`age` DESC, n.`name`");
   assert.throws(() => compileOrder(person, { age: "down" } as never, "n"), /asc/);
 });

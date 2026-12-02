@@ -3,6 +3,7 @@
 
 import { Prop, type PropShape, type PropsIn, type PropsOut } from "./props.ts";
 import { OgmError } from "./errors.ts";
+import type { EdgeWhere, OrderBy, Where } from "./where.ts";
 
 /** Which way a relation's edges point, seen from the entity that has it. */
 export type RelationDirection = "out" | "in" | "both";
@@ -134,16 +135,44 @@ export type InputOf<S, K extends ModelName<S>> = Input<DefsOf<S>, K>;
 /** The names of model `K`'s relations. */
 export type RelationName<D extends SchemaDef, K extends keyof D & string> = keyof RelationsOf<D[K]> & string;
 
-type TargetName<D extends SchemaDef, K extends keyof D & string, R> = R extends keyof RelationsOf<D[K]>
+/** The model a relation of model `K` points at. */
+export type TargetName<D extends SchemaDef, K extends keyof D & string, R> = R extends keyof RelationsOf<D[K]>
   ? RelationsOf<D[K]>[R] extends Relation<infer T, any, any>
     ? T & keyof D & string
     : never
   : never;
 
-/** Relations to load with the entities: names, and deeper levels as `{ name: [...] }`. */
+/** The edge properties a relation of model `K` declares. */
+export type EdgePropsOf<D extends SchemaDef, K extends keyof D & string, R> = R extends keyof RelationsOf<D[K]>
+  ? RelationsOf<D[K]>[R] extends Relation<any, any, infer EP>
+    ? EP
+    : {}
+  : {};
+
+/** How to load one relation: some of its nodes, sorted, at most `limit` per entity, and deeper levels. */
+export interface IncludeOptions<D extends SchemaDef, T extends keyof D & string, EP extends PropShape> {
+  where?: Where<D, T>;
+  /** Conditions on the edges' own properties. */
+  edge?: EdgeWhere<EP>;
+  orderBy?: OrderBy<keyof D[T]["properties"] & string>;
+  /** At most this many related nodes per entity. */
+  limit?: number;
+  include?: Include<D, T>;
+}
+
+/**
+ * Relations to load with the entities: names, deeper levels as
+ * `{ name: [...] }`, or `{ name: { where, edge, orderBy, limit, include } }`.
+ * A relation loaded with conditions or a limit holds only those nodes; saving
+ * it changes only the edges it holds.
+ */
 export type Include<D extends SchemaDef, K extends keyof D & string> = readonly (
   | RelationName<D, K>
-  | { [R in RelationName<D, K>]?: Include<D, TargetName<D, K, R>> }
+  | {
+      [R in RelationName<D, K>]?:
+        | Include<D, TargetName<D, K, R>>
+        | IncludeOptions<D, TargetName<D, K, R>, EdgePropsOf<D, K, R>>;
+    }
 )[];
 
 // Runtime metadata

@@ -144,13 +144,43 @@ session of its own) reads and writes one model:
 | `create(data)` | none: validates and returns a new entity |
 | `insert(data)`, `save(entity)`, `delete(entity)` | `add`/`remove` and `flush` |
 | `update(id, changes)` | one `update_node`, validated |
+| `upsert(data, { on })` | one `MERGE` on a key: never two nodes |
+| `findOrCreate(where, data)` | `list`, then `insert` |
+| `updateMany(where, changes)`, `deleteMany(where)` | one GQ statement each |
+| `increment(id or where, amounts)` | `SET n.x = coalesce(n.x, 0) + $d`: no lost updates |
+| `traverse(start, relation, { depth })` | a pattern, variable length for a relation to the same model |
+| `countRelated(entity, relation)` | `count(DISTINCT m)` |
 
 `where` holds a value (equal) or conditions per property: `eq`, `ne`,
 `lt`, `lte`, `gt`, `gte`, `in`, `prefix`, `exists` (the engine's own
-lookup conditions, so `find` passes them unchanged); `list` and `count`
-also take a relation's name with conditions on the related nodes
-(`{ employer: { name: "Acme" } }`, an `EXISTS` pattern). Values are
-encoded as stored (a `Date` as its ISO string).
+lookup conditions, so `find` passes them unchanged). Everything that runs
+GQ also takes a relation's name with conditions on the related nodes
+(`{ employer: { name: "Acme" } }`, an `EXISTS` pattern), `$edge` for the
+edge's own properties, and `$or`, `$and` and `$not`. Values are encoded
+as stored (a `Date` as its ISO string). Relations are read as they hold
+now: an edge whose `valid_to` has passed (by the client's clock, as the
+OGM's own invalidations) is history.
+
+**Beyond one model.** Three ways, from the most to the least structured:
+
+- The **query builder**: `match(alias, model)`, `related` and `optional`
+  (a relation from a bound name to a new one, with conditions on its
+  nodes and edges, and steps for a relation to the same model), `where`,
+  `orderBy`, `skip`, `limit`, `distinct`; `all`, `first`, `pluck`,
+  `count` and `toGQ`. Each name's type comes from the schema, so rows are
+  typed, and an optional part is `null` where it does not match. It
+  compiles to `MATCH`/`OPTIONAL MATCH` clauses, each with the conditions
+  of the name it binds.
+- **`query(statement, params)`**: any GQ. Its results are mapped back:
+  nodes with a model's label become that model's entities (the
+  session's own objects), edges stay edge records, and lists and maps
+  are walked. The `gq` template makes every interpolated value a
+  parameter, never text; `ident` puts an identifier.
+- **`script(text, params)`**: statements separated by `;`, run in one
+  transaction (or each on its own, for index and constraint statements).
+
+`path(from, to, { via, maxDepth, direction })` gives the shortest path
+over edges that hold now, its nodes as entities.
 
 **Loading related nodes.** `include: ["employer", { friends: ["employer"] }]`
 on any read loads relations eagerly: one GQ statement per relation and
@@ -163,7 +193,9 @@ the number of entities. `session.load(entity, "friends")` loads one later.
   says what `apply` would create, and which indexes and constraints the
   OGM made earlier are no longer declared. Everything the OGM creates is
   named `ogm_<label>_<properties>_<kind>`, so it can tell its own from
-  others'.
+  others'. An index the engine made under an automatic indexing policy
+  (`auto_…`) is replaced by the declared one of the same shape; one made
+  by hand that covers a declared index is kept (`covered`).
 - `ogm.schema.apply({ drop })` creates what is missing (`IF NOT EXISTS`)
   and, with `drop`, drops the OGM's obsolete ones. The engine checks the
   data already there; a rule the data breaks is refused with the records

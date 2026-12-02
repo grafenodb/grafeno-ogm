@@ -7,9 +7,19 @@ import type { Node, Edge } from "@grafenodb/client";
 import { type Backend, emptyPlan, type NodeRef, planIsEmpty, type WritePlan } from "./backend.ts";
 import { OgmError, ValidationError } from "./errors.ts";
 import { type Issue, isPlainObject } from "./props.ts";
+import { convertValue, GqStatement, type PathOptions, type PathResult, pathStatement, QueryBuilder, type Rows } from "./query.ts";
 import { Repository } from "./repository.ts";
-import { type Entity, type Include, type ModelMeta, q, type RelationMeta, type Schema, type SchemaDef } from "./schema.ts";
-import { currentEdge, Params } from "./where.ts";
+import { type Entity, type Include, type ModelMeta, type RelationMeta, type Schema, type SchemaDef } from "./schema.ts";
+import { compileEdgeGq, compileGq, currentEdge, orderKeys, Params, relationPattern } from "./where.ts";
+
+/** How to load one relation: only some related nodes, sorted, at most `limit` per entity. */
+export interface RelationLoadOptions {
+  where?: Record<string, unknown>;
+  /** Conditions on the edges' own properties. */
+  edge?: Record<string, unknown>;
+  orderBy?: string | Record<string, string>;
+  limit?: number;
+}
 
 interface LoadedEdge {
   edgeId: string;
@@ -188,6 +198,80 @@ export class Session<D extends SchemaDef = SchemaDef> {
     return entity;
   }
 
+  // Queries beyond one model
+
+  /**
+   * Runs GQ written by hand (a string with `params`, or a `gq` statement):
+   * rows as objects by column, nodes of the schema's models as this
+   * session's entities, edges as edge records.
+   */
+  async query<T = Record<string, unknown>>(statement: string | GqStatement, params: Record<string, unknown> = {}): Promise<Rows<T>> {
+    const [text, values] = statement instanceof GqStatement ? [statement.statement, { ...statement.params, ...params }] : [statement, params];
+    const result = await this.backend.query(text, values);
+    return {
+      columns: result.columns,
+      rows: result.rows.map(
+        (row) => Object.fromEntries(result.columns.map((column, at) => [column, convertValue(this, row[at])])) as T,
+      ),
+      stats: result.stats,
+    };
+  }
+
+  /** A query over a pattern of several models, starting with the nodes of `model` bound to `alias`. */
+  match<A extends string, K extends keyof D & string>(alias: A, model: K): QueryBuilder<D, Record<A, K>> {
+    return new QueryBuilder<D, Record<A, K>>(this, alias, model);
+  }
+
+  /** The shortest path between two nodes over edges that hold now, or null. */
+  async path(from: object | string, to: object | string, options: PathOptions = {}): Promise<PathResult | null> {
+    const id = (entity: object | string) => {
+      if (typeof entity === "string") return entity;
+      const value = (entity as AnyEntity).id;
+      if (typeof value !== "string" || !this.isPersisted(entity)) throw new OgmError("path: this entity is not saved yet");
+      return value;
+    };
+    const { statement, params } = pathStatement(id(from), id(to), options);
+    const result = await this.backend.query(statement, params);
+    const row = result.rows[0];
+    if (!row) return null;
+    return {
+      nodes: (row[0] as Node[]).map((node) => this.entityOf(node)),
+      edges: row[1] as Edge[],
+      length: Number(row[2]),
+    };
+  }
+
+  /** The entity of a node, by its labels (the model whose label it has); the node itself when no model has one. */
+  entityOf(node: Node): unknown {
+    for (const label of node.labels) {
+      for (const meta of this.schema.models.values()) {
+        if (meta.label === label) return this.hydrate(meta, node);
+      }
+    }
+    return node;
+  }
+
+  /** The session's object for a node, if it has one. */
+  known(meta: ModelMeta, id: string): object | undefined {
+    return this.#identity.get(this.#key(meta, id))?.deref();
+  }
+
+  /** Nodes deleted by a statement: their entities are removed, and left out of loaded relations. */
+  deleted(meta: ModelMeta, ids: readonly string[]): void {
+    const gone = new Set<object>();
+    for (const id of ids) {
+      const entity = this.known(meta, id);
+      if (!entity) continue;
+      const state = this.#states.get(entity)!;
+      state.removed = true;
+      this.#identity.delete(this.#key(meta, id));
+      this.#added.delete(entity);
+      this.#removed.delete(entity);
+      gone.add(entity);
+    }
+    if (gone.size) this.#forget(new Set(), gone, new Set(), (entity) => this.#states.get(entity)?.id ?? "");
+  }
+
   /** Sets an entity's properties (and snapshot) to what the node holds. */
   refresh(entity: object, node: Node): void {
     this.#fill(entity as AnyEntity, this.#state(entity), node);
@@ -328,7 +412,12 @@ export class Session<D extends SchemaDef = SchemaDef> {
   }
 
   /** Loads one relation of entities of one model; returns the related entities. */
-  async loadRelation(entities: object[], relation: RelationMeta, assign: boolean): Promise<object[]> {
+  async loadRelation(
+    entities: object[],
+    relation: RelationMeta,
+    assign: boolean,
+    options: RelationLoadOptions = {},
+  ): Promise<object[]> {
     const sources = new Map<string, object>();
     for (const entity of entities) {
       const state = this.#state(entity);
@@ -336,22 +425,29 @@ export class Session<D extends SchemaDef = SchemaDef> {
       else if (assign) (entity as AnyEntity)[relation.name] = relation.cardinality === "one" ? null : [];
     }
     if (!sources.size) return [];
-    const edge = `[r:${q(relation.label)}]`;
-    const target = `(m:${q(relation.target.label)})`;
-    const pattern =
-      relation.direction === "out" ? `-${edge}->${target}` : relation.direction === "in" ? `<-${edge}-${target}` : `-${edge}-${target}`;
     const params = new Params();
     params.values.ids = [...sources.keys()];
+    const conditions = [
+      currentEdge("r", params),
+      compileEdgeGq(`${relation.model.name}.${relation.name}`, relation.properties, options.edge, "r", params),
+      compileGq(relation.target, options.where, "m", params),
+    ].filter(Boolean);
+    const order = ["id", ...orderKeys(relation.target, options.orderBy, "m")].join(", ");
     const result = await this.backend.query(
-      `UNWIND $ids AS id MATCH (n {@id: id})${pattern} WHERE ${currentEdge("r", params)} RETURN id, r, m`,
+      `UNWIND $ids AS id MATCH ${relationPattern(relation, "n {@id: id}", "r", "m")} WHERE ${conditions.join(" AND ")} ` +
+        `RETURN id, r, m ORDER BY ${order}`,
       params.values,
     );
+    if (options.limit !== undefined && (!Number.isSafeInteger(options.limit) || options.limit < 0)) {
+      throw new OgmError("an include's limit must be a whole number, 0 or more");
+    }
     const found = new Map<string, LoadedEdge[]>();
     const targets: object[] = [];
     for (const [id, edgeRow, nodeRow] of result.rows) {
       const edgeRecord = edgeRow as Edge;
       const list = found.get(id as string) ?? [];
       if (list.some((known) => known.edgeId === edgeRecord.id)) continue;
+      if (options.limit !== undefined && list.length >= options.limit) continue;
       const node = this.hydrate(relation.target, nodeRow as Node);
       const props: Record<string, unknown> = {};
       for (const name of relation.properties?.keys() ?? []) {
@@ -384,19 +480,32 @@ export class Session<D extends SchemaDef = SchemaDef> {
   /** Loads an include tree on entities of one model. */
   async loadInclude(meta: ModelMeta, entities: object[], include: readonly unknown[] | undefined): Promise<void> {
     if (!include?.length || !entities.length) return;
-    const levels = new Map<string, unknown[]>();
+    const levels = new Map<string, { deeper: unknown[]; options: RelationLoadOptions }>();
+    const level = (name: string) => {
+      const known = levels.get(name) ?? { deeper: [], options: {} };
+      levels.set(name, known);
+      return known;
+    };
     for (const item of include) {
-      if (typeof item === "string") levels.set(item, levels.get(item) ?? []);
+      if (typeof item === "string") level(item);
       else if (isPlainObject(item)) {
-        for (const [name, deeper] of Object.entries(item)) {
-          levels.set(name, [...(levels.get(name) ?? []), ...((deeper as unknown[] | undefined) ?? [])]);
+        for (const [name, value] of Object.entries(item)) {
+          const known = level(name);
+          if (Array.isArray(value)) known.deeper.push(...value);
+          else if (isPlainObject(value)) {
+            const { include: deeper, ...options } = value as RelationLoadOptions & { include?: unknown[] };
+            known.options = options;
+            known.deeper.push(...(deeper ?? []));
+          } else if (value !== undefined) {
+            throw new OgmError(`include: ${name} takes a list of deeper relations or { where, edge, orderBy, limit, include }`);
+          }
         }
       } else throw new OgmError(`include takes relation names and { relation: [...] }, not ${JSON.stringify(item)}`);
     }
-    for (const [name, deeper] of levels) {
+    for (const [name, { deeper, options }] of levels) {
       const relation = meta.relations.get(name);
       if (!relation) throw new OgmError(`${meta.name} has no relation ${JSON.stringify(name)}`);
-      const targets = await this.loadRelation(entities, relation, true);
+      const targets = await this.loadRelation(entities, relation, true, options);
       await this.loadInclude(relation.target, [...new Set(targets)], deeper);
     }
   }

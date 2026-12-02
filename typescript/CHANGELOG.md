@@ -6,6 +6,45 @@ publish workflow refuses a tag whose version has no section. It builds on
 `@grafenodb/client` 0.5.1 or later and needs an engine with entity lookups
 (`POST /v1/{ns}/nodes/find`), batches and transactions: 0.6.0 or later.
 
+## 0.2.0
+
+Queries of every shape: conditions combined, operations on many nodes at
+once, the graph walked, a typed builder over several models, and GQ written
+by hand. Nothing changes for code written for 0.1.0, except that
+`SchemaPlan` has a new field, `covered`.
+
+- **Added**: `$or`, `$and` and `$not` in conditions, and `$edge` for a
+  relation's edge properties (`{ employer: { $edge: { since: { gte: 2020 } } } }`),
+  in `list`, `count`, the bulk operations, `include` and the builder.
+- **Added**: `include` options per relation, `{ where, edge, orderBy, limit,
+  include }`. A relation loaded in part changes only the edges it holds when
+  saved.
+- **Added**: bulk operations on the repository. `upsert(data, { on })` runs
+  one `MERGE` on a key, so two writers never make two nodes. `findOrCreate`,
+  `updateMany` and `deleteMany` run one statement each. `increment` adds in
+  the engine, so no update is lost. The session's objects follow these writes.
+- **Added**: the graph. `repository.traverse(start, relation, { depth })`
+  goes one step or several, each node once, with conditions, order and
+  pages. `repository.countRelated` counts. `ogm.path(from, to, { via,
+  maxDepth })` finds the shortest path over edges that hold now.
+- **Added**: the query builder, `ogm.match("p", "Person").related("p",
+  "employer", "c").optional("c", "staff", "s").where(…).orderBy(…).all()`.
+  Rows are typed by name, optional parts are `null` when they do not match,
+  and `pluck`, `first`, `count`, `distinct` and `toGQ` are available. It
+  runs inside transactions too.
+- **Added**: GQ written by hand. `ogm.query(statement, params)` returns rows
+  as objects, with nodes of the models as entities and edges as records. The
+  `gq` template makes interpolated values parameters, never text (`ident`
+  for identifiers). `ogm.script(text, params)` runs several statements in
+  one transaction.
+- **Changed**: `ogm.schema.apply()` replaces an index the engine made on its
+  own (`auto_…`) with the declared one of the same shape. An index made by
+  hand that already covers a declared one is left alone and listed in the
+  plan's `covered`.
+- **Fixed** (unreleased in 0.1.0): a relation that keeps its history
+  (`onUnlink: "invalidate"`) can link nodes inside a transaction: the edge
+  gets `valid_from` in its `CREATE`.
+
 ## 0.1.0
 
 The first version.
