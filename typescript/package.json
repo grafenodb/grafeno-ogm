@@ -1,0 +1,60 @@
+{
+  "name": "@grafenodb/ogm",
+  "version": "0.1.0",
+  "description": "Object-graph mapper for Grafeno: typed models, relations, sessions and schema rules over @grafenodb/client",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "sideEffects": false,
+  "keywords": [
+    "grafeno",
+    "graph",
+    "graph-database",
+    "ogm",
+    "orm",
+    "object-graph-mapper",
+    "knowledge-graph"
+  ],
+  "homepage": "https://github.com/grafenodb/grafeno-ogm/tree/main/typescript#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/grafenodb/grafeno-ogm.git",
+    "directory": "typescript"
+  },
+  "bugs": {
+    "url": "https://github.com/grafenodb/grafeno-ogm/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/tsconfig.json",
+    "test": "node --test \"test/**/*.test.ts\""
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "peerDependencies": {
+    "@grafenodb/client": "^0.5.1"
+  },
+  "devDependencies": {
+    "@grafenodb/client": "^0.5.1",
+    "@types/node": "^24.0.0",
+    "typescript": "^7.0.2"
+  }
+}

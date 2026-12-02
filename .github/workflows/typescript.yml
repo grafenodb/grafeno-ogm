@@ -1,0 +1,61 @@
+# The TypeScript OGM (typescript/): type-checked (TypeScript 7), built and
+# tested against the real engine: the latest published engine release,
+# started by the tests with `grafeno serve --memory`. Called by publish.yml
+# before a release.
+name: TypeScript OGM
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "typescript/**"
+      - ".github/workflows/typescript.yml"
+      - ".github/workflows/publish.yml"
+  pull_request:
+    paths:
+      - "typescript/**"
+      - ".github/workflows/typescript.yml"
+      - ".github/workflows/publish.yml"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: typescript
+
+jobs:
+  test:
+    name: Build and test against the latest published engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - name: Install the dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Type-check (sources, tests and type-level checks)
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
+      - name: Download the latest published engine
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dir="$RUNNER_TEMP/engine"
+          mkdir -p "$dir"
+          gh release download --repo grafenodb/grafeno \
+            --pattern 'grafeno-x86_64-unknown-linux-musl.tar.gz' --dir "$dir"
+          tar -xzf "$dir/grafeno-x86_64-unknown-linux-musl.tar.gz" -C "$dir"
+          "$dir/grafeno" --version
+          echo "GRAFENO_BIN=$dir/grafeno" >> "$GITHUB_ENV"
+      - name: Test against the real engine
+        run: npm test
+      - name: Pack the package as it would be published
+        run: npm pack --dry-run
