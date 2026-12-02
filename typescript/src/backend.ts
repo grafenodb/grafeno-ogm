@@ -193,12 +193,11 @@ export class TransactionBackend implements Backend {
       await this.query("MATCH ()-[r {@id: $id}]->() SET r.@valid_to = $at", { id: edge.id, at: edge.at });
     }
     for (const edge of plan.edgeCreates) {
-      const sets = [
-        ...(Object.keys(edge.props).length ? ["r += $props"] : []),
-        ...(edge.validFrom ? ["r.@valid_from = $validFrom"] : []),
-      ];
+      // An edge's valid_from is given when it is created; SET may only end it.
+      const since = edge.validFrom ? " {@valid_from: $validFrom}" : "";
+      const set = Object.keys(edge.props).length ? " SET r += $props" : "";
       const result = await this.query(
-        `MATCH (a {@id: $from}), (b {@id: $to}) CREATE (a)-[r:${q(edge.label)}]->(b)${sets.length ? ` SET ${sets.join(", ")}` : ""} RETURN r.@id`,
+        `MATCH (a {@id: $from}), (b {@id: $to}) CREATE (a)-[r:${q(edge.label)}${since}]->(b)${set} RETURN r.@id`,
         { from: id(edge.from), to: id(edge.to), props: edge.props, validFrom: edge.validFrom ?? null },
       );
       if (!result.rows.length) throw new GrafenoError(404, "not_found", `node ${id(edge.from)} or ${id(edge.to)} not found`);
